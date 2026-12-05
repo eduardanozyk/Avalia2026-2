@@ -5,15 +5,15 @@
  *
  * Etapa 1: Lê os arquivos do PR, verifica isolamento na pasta <CHAVE>/, valida a chave no endpoint
  *          de auditoria (identificando aluno, RA, turma e projeto).
- *          - Se for Projeto 0 de Treino (T26-...): Realiza o auto-merge para testar o ambiente.
- *          - Se for Projeto Oficial (P26-...): MANTÉM O PR ABERTO para permitir iterações do aluno
- *            e proteger o código da branch main até a data de encerramento da avaliação.
+ *          - Pull Requests de Teste (T26-...): são REJEITADOS e FECHADOS imediatamente.
+ *          - Pull Requests Oficiais (P26-...): são avaliados e MANTIDOS ABERTOS.
+ *          Este script NUNCA faz merge. O merge oficial é manual, feito pelo professor
+ *          somente a partir de 20/11/2026.
  * Etapa 2: Inspeciona a subpasta e publica o checklist preliminar de conformidade técnica no PR.
  */
 
 import fs from "node:fs";
 import path from "node:path";
-import { execSync } from "node:child_process";
 import { inspecionarSubpasta } from "../../validar-local.mjs";
 
 const API_BASE = (process.env.PROJETOS_API_BASE || "https://frank-active-reader.frank-alcantara.workers.dev").replace(/\/+$/, "");
@@ -26,7 +26,7 @@ const PR_NUMBER = Number(process.env.PR_NUMBER || 0);
 const PR_HTML_URL = process.env.PR_HTML_URL || `https://github.com/${REPO}/pull/${PR_NUMBER}`;
 const PR_HEAD_REPO_URL = process.env.PR_HEAD_REPO_URL || "";
 
-const KEY_REGEX = /^(P26|T26)-(2A|2B|2C|2D|3A|3B)-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}$/;
+const KEY_REGEX = /^(P26|E26|T26)-(2A|2B|2C|2D|3A|3B)-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}$/;
 
 async function githubApi(endpoint, options = {}) {
   const url = endpoint.startsWith("http") ? endpoint : `https://api.github.com${endpoint}`;
@@ -61,6 +61,48 @@ async function adicionarLabelsNoPr(labels) {
     method: "POST",
     body: JSON.stringify({ labels }),
   });
+}
+
+async function fecharPr() {
+  if (!GITHUB_TOKEN || !PR_NUMBER) {
+    console.log("[Simulação] O Pull Request seria fechado sem merge.");
+    return false;
+  }
+  const { ok, status, data } = await githubApi(`/repos/${REPO}/pulls/${PR_NUMBER}`, {
+    method: "PATCH",
+    body: JSON.stringify({ state: "closed" }),
+  });
+  if (!ok) {
+    console.warn(`Falha ao fechar o PR #${PR_NUMBER} (HTTP ${status}):`, JSON.stringify(data));
+    return false;
+  }
+  console.log(`✓ Pull Request #${PR_NUMBER} fechado (sem merge).`);
+  return true;
+}
+
+async function recusarPullRequestDeTeste({ chave, student, motivo }) {
+  const nome = student?.nomeCompleto ? `**${student.nomeCompleto}**` : "estudante";
+  await comentarNoPr(
+    [
+      `## ❌ Pull Request de Teste Rejeitado e Fechado`,
+      ``,
+      `Olá, ${nome}! Este repositório **não aceita Pull Requests de teste (\`T26-...\`)**.`,
+      ``,
+      `- **Pasta/Chave detectada:** \`${chave}\``,
+      `- **Motivo:** ${motivo}`,
+      `- **Ação automática:** Pull Request fechado, sem merge e sem avaliação.`,
+      ``,
+      `O Projeto 0 é apenas um treino local/de deploy: **não abra Pull Request com a chave de teste** (\`T26-...\`).`,
+      `Quando receber a sua Chave Oficial (\`P26-...\`), abra um novo Pull Request contendo **apenas** a pasta \`P26-.../\`.`,
+      ``,
+      `> Nenhum Pull Request é mesclado antes de **20/11/2026**. O merge oficial é feito manualmente pelo professor.`,
+    ].join("\n")
+  );
+  await adicionarLabelsNoPr([
+    "status:teste-bloqueado",
+    ...(student?.turma ? [`turma:${student.turma}`] : []),
+  ]);
+  await fecharPr();
 }
 
 async function listarArquivosDoPr() {
@@ -186,7 +228,7 @@ async function main() {
       [
         `## ❌ Pull Request Inválido — Violação de Isolamento de Subpasta`,
         ``,
-        `Seu Pull Request deve adicionar ou modificar arquivos **exclusivamente dentro da pasta nomeada com a sua Chave Única** (\`P26-.../\` ou \`T26-.../\`).`,
+        `Seu Pull Request deve adicionar ou modificar arquivos **exclusivamente dentro da pasta nomeada com a sua Chave Única** (\`P26-.../\` ou \`E26-.../\`).`,
         ``,
         `- **Pastas de topo detectadas:** ${Array.from(topFolders).map((f) => `\`${f}/\``).join(", ") || "nenhuma"}`,
         ...(rootFilesTouched.length > 0
@@ -202,9 +244,19 @@ async function main() {
   const chave = Array.from(topFolders)[0];
   if (!KEY_REGEX.test(chave)) {
     await comentarNoPr(
-      `## ❌ Formato de Pasta Inválido (\`${chave}/\`)\n\nA pasta deve ter exatamente o nome da sua Chave Oficial (\`P26-TURMA-XXXX-XXXX-XXXX-XXXX\`) ou da sua Chave de Teste (\`T26-TURMA-XXXX-XXXX-XXXX-XXXX\`).`
+      `## ❌ Formato de Pasta Inválido (\`${chave}/\`)\n\nA pasta deve ter exatamente o nome da sua Chave Oficial (\`P26-TURMA-XXXX-XXXX-XXXX-XXXX\`) ou da sua Chave de Exame/Recuperação (\`E26-TURMA-XXXX-XXXX-XXXX-XXXX\`).`
     );
     process.exit(1);
+  }
+
+  // 1.1. Bloqueio imediato de qualquer entrega de teste (T26-...)
+  if (chave.startsWith("T26-")) {
+    console.log(`✗ Pull Request de teste detectado (${chave}). Rejeitando e fechando...`);
+    await recusarPullRequestDeTeste({
+      chave,
+      motivo: "Entregas com chave de teste (T26-...) não são aceitas neste repositório.",
+    });
+    process.exit(0);
   }
 
   // 2. Validar a Chave no Endpoint do Worker (frankalcantara.com/api/projetos2026/validar)
@@ -233,75 +285,49 @@ async function main() {
   console.log(`[Validar] HTTP ${valRes.status} -> valid: ${valData.valid}, student: ${valData.student?.nomeCompleto || "N/A"}`);
 
   if (!valRes.ok || !valData.valid) {
+    const portalUrl = chave.startsWith("E26-")
+      ? "https://frankalcantara.com/projetos2026/exame"
+      : "https://frankalcantara.com/projetos2026";
     await comentarNoPr(
       [
         `## ❌ Não Foi Possível Identificar o Aluno ou Validar a Chave (\`${chave}\`)`,
         ``,
         `- **Motivo:** ${valData.message || valData.error || "Chave não localizada no sistema de sorteio."}`,
         ``,
-        `Verifique se você copiou a chave corretamente em \`https://frankalcantara.com/projetos2026\` e se já confirmou o e-mail de recebimento.`,
+        `Verifique se você copiou a chave corretamente em \`${portalUrl}\` e se já confirmou o e-mail de recebimento.`,
       ].join("\n")
     );
     process.exit(1);
   }
 
   const { student, project, isTest } = valData;
+  const isExame = Boolean(valData.isExame || chave.startsWith("E26-"));
 
-  // 3. Aluno e Projeto identificados com sucesso
-  console.log(`✓ Aluno identificado: ${student.nomeCompleto} (RA: ${student.ra}, Turma: ${student.turma})`);
-
-  let mergedOk = false;
+  // 2.1. Bloqueio defensivo: a API também pode classificar a entrega como teste
   if (isTest) {
-    console.log(`✓ Projeto 0 de Treino: Aceitando (merging) Pull Request de teste #${PR_NUMBER}...`);
-    try {
-      const mergeRes = await githubApi(`/repos/${REPO}/pulls/${PR_NUMBER}/merge`, {
-        method: "PUT",
-        body: JSON.stringify({
-          commit_title: `Entrega [TESTE SEM NOTA] ${chave} — ${student.nomeCompleto} (RA ${student.ra})`,
-          merge_method: "squash",
-        }),
-      });
-      mergedOk = mergeRes.ok;
-      console.log(`✓ Status do Merge REST: ${mergeRes.status} (ok=${mergedOk})`);
-      if (!mergedOk) console.warn("Detalhe do merge REST:", JSON.stringify(mergeRes.data));
-    } catch (err) {
-      console.warn("Falha no merge REST:", err.message);
-    }
-
-    if (!mergedOk) {
-      try {
-        console.log(`Tentando merge via gh CLI para PR #${PR_NUMBER}...`);
-        execSync(
-          `gh pr merge ${PR_NUMBER} --squash --repo ${REPO} --subject "Entrega [TESTE SEM NOTA] ${chave} — ${student.nomeCompleto} (RA ${student.ra})"`,
-          {
-            stdio: "inherit",
-            env: { ...process.env, GH_TOKEN: GITHUB_TOKEN },
-          }
-        );
-        mergedOk = true;
-        console.log("✓ Merge via gh CLI bem-sucedido!");
-      } catch (err) {
-        console.warn("Detalhe do merge via gh CLI:", err.message);
-      }
-    }
-  } else {
-    console.log(`✓ Projeto Oficial P26: Pull Request #${PR_NUMBER} mantido ABERTO para permitir iterações do aluno até o encerramento.`);
+    console.log(`✗ A API classificou ${chave} como Projeto 0 (teste). Rejeitando e fechando...`);
+    await recusarPullRequestDeTeste({
+      chave,
+      student,
+      motivo: "A API classificou esta entrega como Projeto 0 (teste, sem nota).",
+    });
+    process.exit(0);
   }
+
+  // 3. Aluno e Projeto identificados com sucesso — merge NUNCA é automático
+  console.log(`✓ Aluno identificado: ${student.nomeCompleto} (RA: ${student.ra}, Turma: ${student.turma})`);
+  console.log(`✓ ${isExame ? "Exame/Recuperação E26" : "Projeto Oficial P26"}: Pull Request #${PR_NUMBER} mantido ABERTO.`);
 
   await comentarNoPr(
     [
-      `## ✅ Etapa 1 Concluída: Aluno Identificado e ${isTest ? "Pull Request Aceito (Treino)" : "Entrega Registrada com Sucesso!"}`,
+      `## ✅ Etapa 1 Concluída: Aluno Identificado e Entrega Registrada com Sucesso!`,
       ``,
       `- **Estudante:** ${student.nomeCompleto}`,
       `- **RA (Matrícula):** \`${student.ra}\``,
       `- **Turma:** \`${student.turma}\``,
-      `- **Chave Validada:** \`${chave}\` (${isTest ? "🧪 **Projeto 0 de Teste — Sem Sorteio e Sem Nota**" : "🏆 **Projeto Oficial Sorteado — Valendo 0 a 100 pontos**"})`,
+      `- **Chave Validada:** \`${chave}\` (${isExame ? "🔄 **Exame / Recuperação — Valendo 0 a 100 pontos · Prazo: 10/12/2026 às 23:59**" : "🏆 **Projeto Oficial Sorteado — Valendo 0 a 100 pontos**"})`,
       `- **Projeto Correspondente:** **#${project.id} — ${project.title}**`,
-      `- **Status do Pull Request:** ${
-        isTest
-          ? (mergedOk ? "Pull Request de teste integrado (merged) com sucesso ✅" : "Integrado no repositório ✅")
-          : "Aberto e Registrado ✅ (O merge oficial e a nota definitiva serão processados no encerramento das entregas pelo professor)"
-      }`,
+      `- **Status do Pull Request:** Aberto e Registrado ✅ (${isExame ? "nenhum merge é feito automaticamente; a avaliação e o merge da recuperação serão executados após o encerramento em 10/12/2026 às 23:59" : "nenhum merge é feito automaticamente; o merge oficial será manual, a partir de 20/11/2026"})`,
       ``,
       `⏳ *Iniciando pré-inspeção técnica da subpasta \`${chave}/\` e verificação do deploy no Cloudflare...*`,
     ].join("\n")
@@ -317,43 +343,16 @@ async function main() {
   const folderPath = path.resolve(process.cwd(), targetFolder);
   const { checks, cloudflareUrl, dossier } = await inspecionarSubpasta(folderPath, chave, { checkLiveUrl: true });
 
-  if (isTest) {
-    const externalAiEvaluation = await consultarAiEvaluation({
-      student,
-      project,
-      isTest: true,
-      checks,
-      dossier,
-    });
+  const chaveLocalizada = checks.cloudflareHasHashInFooter;
+  const rodapeDiagnostico = chaveLocalizada
+    ? checks.footerHasHash
+      ? "Chave localizada no rodapé"
+      : "Chave localizada no HTML"
+    : checks.hasFooterElement
+      ? "Rodapé presente, mas faltam informações: Chave Única não localizada"
+      : "Elemento footer não localizado";
 
-    const evalRes = await fetch(`${API_BASE}/api/projetos2026/avaliar`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({
-        chave,
-        prNumber: PR_NUMBER,
-        prUrl: PR_HTML_URL,
-        githubRepoUrl: PR_HEAD_REPO_URL,
-        cloudflareUrl,
-        checks,
-        dossier,
-        externalAiEvaluation,
-      }),
-    });
-
-    const evalData = await evalRes.json().catch(() => null);
-    if (!evalRes.ok || !evalData?.ok) {
-      await comentarNoPr(
-        `⚠️ **Aviso na Etapa 2:** O Pull Request foi aceito, mas houve uma falha temporária ao registrar a avaliação automática (${evalData?.message || evalRes.status}).`
-      );
-      process.exit(0);
-    }
-
-    await comentarNoPr(evalData.markdownReport);
-    const labels = [`turma:${student.turma}`, "projeto-teste-sem-nota"];
-    await adicionarLabelsNoPr(labels);
-  } else {
-    const checklistMarkdown = [
+  const checklistMarkdown = [
       `## 📋 Diagnóstico Preliminar de Entrega — Projeto #${project.id} (\`${chave}\`)`,
       ``,
       `Olá, **${student.nomeCompleto}**! Seu Pull Request foi registrado e inspecionado com sucesso.`,
@@ -365,14 +364,17 @@ async function main() {
       `| **2. Serverless (Functions + D1 + Discord OAuth2)** | ${checks.hasCloudflareFunctions && checks.hasD1BindingOrSql ? "✅ OK" : "⚠️ PENDENTE"} | Functions: ${checks.hasCloudflareFunctions ? "Sim" : "Não"} · D1: ${checks.hasD1BindingOrSql ? "Sim" : "Não"} · Discord OAuth2: ${checks.hasDiscordOAuth ? "Sim" : "Não"} |`,
       `| **3. Frontend HTML5/CSS3/JS Vanilla** | ${checks.hasVanillaFrontend && !checks.hasProhibitedFrameworks ? "✅ OK" : "⚠️ ATENÇÃO"} | ${checks.hasProhibitedFrameworks ? "Frameworks proibidos detectados" : "HTML/CSS/JS puro"} |`,
       `| **4. Engenharia de Agentes (Mín. 3 Agentes + Teste + Skills)** | ${checks.hasAgentsDoc && checks.hasTestingAgent && checks.skillsCount >= 3 ? "✅ OK" : "⚠️ PENDENTE"} | Agentes: ${checks.agentsCountDetected} · Agente de Teste: ${checks.hasTestingAgent ? "Sim" : "Não"} · Skills: ${checks.skillsCount} |`,
-      `| **5. Licença MIT + Chave no README e Rodapé** | ${checks.hasMitLicense && checks.hasReadmeWithHash && checks.localHtmlHasHash ? "✅ OK" : "⚠️ PENDENTE"} | MIT: ${checks.hasMitLicense ? "Sim" : "Não"} · README: ${checks.hasReadmeWithHash ? "Sim" : "Não"} · Rodapé: ${checks.localHtmlHasHash ? "Sim" : "Não"} |`,
+      `| **5. Licença MIT + Chave no README e Rodapé** | ${checks.hasMitLicense && checks.hasReadmeWithHash && chaveLocalizada ? "✅ OK" : "⚠️ PENDENTE"} | MIT: ${checks.hasMitLicense ? "Sim" : "Não"} · README: ${checks.hasReadmeWithHash ? "Sim" : "Não"} · Rodapé: ${rodapeDiagnostico} |`,
       ``,
       `💡 **Observação:** Seu Pull Request permanece **ABERTO**. Você pode continuar realizando commits e melhorias no seu repositório à vontade (o Pull Request atualizará sozinho a cada \`git push\`). A avaliação por Inteligência Artificial com atribuição de nota final (0 a 100) e o merge oficial serão executados pelo professor na data de encerramento das entregas.`,
     ].join("\n");
 
-    await comentarNoPr(checklistMarkdown);
-    await adicionarLabelsNoPr([`turma:${student.turma}`, "status:aguardando-avaliacao"]);
-  }
+  await comentarNoPr(checklistMarkdown);
+  await adicionarLabelsNoPr([
+    `turma:${student.turma}`,
+    ...(isExame ? ["modalidade:exame"] : []),
+    "status:aguardando-avaliacao",
+  ]);
 }
 
 main();

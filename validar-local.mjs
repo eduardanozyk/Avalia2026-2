@@ -3,13 +3,13 @@
  * validar-local.mjs — Validador Local Pré-Pull Request (Zero-Dependências / Compatível com Scoop)
  * Verifica na máquina do laboratório se a pasta <CHAVE>/ cumpre todos os requisitos da rubrica de 100 pontos.
  * Uso:
- *   node validar-local.mjs <SUA-CHAVE-T26-OU-P26>
+ *   node validar-local.mjs <SUA-CHAVE-P26-E26-OU-T26>
  */
 
 import fs from "node:fs";
 import path from "node:path";
 
-const KEY_REGEX = /^(P26|T26)-(2A|2B|2C|2D|3A|3B)-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}$/i;
+const KEY_REGEX = /^(P26|E26|T26)-(2A|2B|2C|2D|3A|3B)-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}$/i;
 const PROHIBITED_FRAMEWORKS = ["react", "react-dom", "vue", "next", "nuxt", "@angular/core", "svelte", "solid-js"];
 
 function listarArquivosRecursivo(dir, baseDir = dir) {
@@ -25,6 +25,16 @@ function listarArquivosRecursivo(dir, baseDir = dir) {
     }
   }
   return results;
+}
+
+function extrairConteudosFooter(html) {
+  const blocos = [];
+  const regex = /<footer\b[^>]*>([\s\S]*?)<\/footer>/gi;
+  let match;
+  while ((match = regex.exec(html)) !== null) {
+    blocos.push(match[1]);
+  }
+  return blocos;
 }
 
 export async function inspecionarSubpasta(rootDir, chave, { checkLiveUrl = true } = {}) {
@@ -59,6 +69,10 @@ export async function inspecionarSubpasta(rootDir, chave, { checkLiveUrl = true 
   const allHtmlContent = htmlFiles.map(readText).join("\n");
   const hasVanillaFrontend = htmlFiles.length > 0;
   const localHtmlHasHash = allHtmlContent.toUpperCase().includes(chave.toUpperCase());
+  const localHtmlHasFooterElement = /<footer\b[^>]*>/i.test(allHtmlContent);
+  const localHtmlFooterHasHash = extrairConteudosFooter(allHtmlContent).some((bloco) =>
+    bloco.toUpperCase().includes(chave.toUpperCase())
+  );
 
   let hasProhibitedFrameworks = false;
   const pkgJsonText = readText("package.json");
@@ -90,6 +104,8 @@ export async function inspecionarSubpasta(rootDir, chave, { checkLiveUrl = true 
   // 6. Verificação Online na Cloudflare
   let cloudflareOnline = false;
   let cloudflareHasHashInFooter = localHtmlHasHash;
+  let hasFooterElement = localHtmlHasFooterElement;
+  let footerHasHash = localHtmlFooterHasHash;
   if (checkLiveUrl && cloudflareUrl && !cloudflareUrl.includes("seu-projeto.pages.dev")) {
     try {
       const controller = new AbortController();
@@ -101,6 +117,13 @@ export async function inspecionarSubpasta(rootDir, chave, { checkLiveUrl = true 
         const liveHtml = await res.text();
         if (liveHtml.toUpperCase().includes(chave.toUpperCase())) {
           cloudflareHasHashInFooter = true;
+        }
+        const liveFooterBlocks = extrairConteudosFooter(liveHtml);
+        if (liveFooterBlocks.length > 0) {
+          hasFooterElement = true;
+        }
+        if (liveFooterBlocks.some((bloco) => bloco.toUpperCase().includes(chave.toUpperCase()))) {
+          footerHasHash = true;
         }
       }
     } catch {
@@ -126,6 +149,9 @@ export async function inspecionarSubpasta(rootDir, chave, { checkLiveUrl = true 
       cloudflareUrl,
       cloudflareOnline,
       cloudflareHasHashInFooter,
+      localHtmlHasHash,
+      hasFooterElement,
+      footerHasHash,
       hasMitLicense,
       hasReadmeWithHash,
       hasAgentsDoc,
@@ -145,7 +171,7 @@ export async function inspecionarSubpasta(rootDir, chave, { checkLiveUrl = true 
 async function main() {
   const rawKey = (process.argv[2] || "").trim().toUpperCase();
   if (!rawKey || !KEY_REGEX.test(rawKey)) {
-    console.error("Uso: node validar-local.mjs <SUA-CHAVE-T26-OU-P26>");
+    console.error("Uso: node validar-local.mjs <SUA-CHAVE-P26-E26-OU-T26>");
     process.exit(1);
   }
 
@@ -187,6 +213,6 @@ async function main() {
   }
 }
 
-if (import.meta.url === `file://${process.argv[1].replace(/\\/g, "/")}` || process.argv[1]?.endsWith("validar-local.mjs")) {
+if (process.argv[1] && (import.meta.url === `file://${process.argv[1].replace(/\\/g, "/")}` || process.argv[1].endsWith("validar-local.mjs"))) {
   main();
 }
